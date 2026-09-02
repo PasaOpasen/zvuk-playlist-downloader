@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Скачивание плейлиста Zvuk по ссылке или ID.
+"""Скачивание одного или нескольких плейлистов Zvuk по ссылке или ID.
 
 Токен берётся из --token, переменной ZVUK_TOKEN или файла .env / token.txt.
 К API ходим редко: треки плейлиста запрашиваются страницами, файлы качаются
@@ -14,6 +14,7 @@ import re
 import sys
 import time
 from pathlib import Path
+from dataclasses import dataclass
 from typing import List, Optional, Sequence
 from urllib.parse import urlparse
 
@@ -196,25 +197,50 @@ def download_file(client: Client, url: str, destination: Path) -> None:
     tmp_path.replace(destination)
 
 
+@dataclass
+class PlaylistResult:
+    playlist_id: str
+    title: str
+    ok: int = 0
+    skipped: int = 0
+    failed: int = 0
+    error: Optional[str] = None
+
+
+def unique_playlist_refs(refs: Sequence[str]) -> List[str]:
+    seen = set()
+    unique: List[str] = []
+    for ref in refs:
+        playlist_id = parse_playlist_id(ref)
+        if playlist_id in seen:
+            print(f"Пропускаю повтор: {ref}")
+            continue
+        seen.add(playlist_id)
+        unique.append(ref)
+    return unique
+
+
 def download_playlist(
+    client: Client,
     playlist_ref: str,
-    token: str,
     output_dir: Path,
     quality: StreamQuality,
-    timeout: float,
     delay: float,
     page_size: int,
     skip_existing: bool,
-) -> None:
+) -> PlaylistResult:
     playlist_id = parse_playlist_id(playlist_ref)
-    client = build_client(token, timeout)
+    result = PlaylistResult(playlist_id=playlist_id, title=playlist_id)
 
     print(f"Плейлист {playlist_id}: запрашиваю метаданные...")
     playlist = with_retries(lambda: client.get_playlist(playlist_id))
     if playlist is None:
-        raise SystemExit(f"Плейлист {playlist_id} не найден.")
+        result.error = "не найден"
+        print(f"  плейлист {playlist_id} не найден, пропускаю")
+        return result
 
-    folder_name = sanitize_filename(playlist.title or f"playlist_{playlist_id}")
+    result.title = playlist.title or playlist_id
+    folder_name = sanitize_filename(result.title or f"playlist_{playlist_id}")
     target_dir = output_dir / folder_name
     target_dir.mkdir(parents=True, exist_ok=True)
 
@@ -223,14 +249,12 @@ def download_playlist(
     if not tracks:
         tracks = list(playlist.tracks or [])
     if not tracks:
-        raise SystemExit("В плейлисте нет треков.")
+        result.error = "нет треков"
+        print("  в плейлисте нет треков, пропускаю")
+        return result
 
-    print(f"{playlist.title}: {len(tracks)} треков → {target_dir}")
+    print(f"{result.title}: {len(tracks)} треков → {target_dir}")
     width = max(2, len(str(len(tracks))))
-
-    ok = 0
-    skipped = 0
-    failed = 0
 
     for index, track in enumerate(tracks, start=1):
         prefix = f"{index:0{width}d}"
@@ -247,7 +271,7 @@ def download_playlist(
         )
         if skip_existing and existing is not None:
             print(f"  уже есть: {existing.name}")
-            skipped += 1
+            result.skipped += 1
             continue
 
         try:
@@ -256,13 +280,13 @@ def download_playlist(
             raise SystemExit("Токен отклонён. Проверьте ZVUK_TOKEN и подписку.")
         except Exception as exc:
             print(f"  не удалось получить ссылку: {exc}")
-            failed += 1
+            result.failed += 1
             time.sleep(delay)
             continue
 
         if stream is None:
             print("  нет прямой ссылки на файл (нужна подписка или трек недоступен)")
-            failed += 1
+            result.failed += 1
             time.sleep(delay)
             continue
 
@@ -273,26 +297,77 @@ def download_playlist(
             download_file(client, stream.stream, destination)
         except Exception as exc:
             print(f"  ошибка скачивания: {exc}")
-            failed += 1
+            result.failed += 1
             time.sleep(delay)
             continue
 
         print(f"  сохранено ({used_quality.value}): {destination.name}")
-        ok += 1
+        result.ok += 1
         time.sleep(delay)
 
-    print(f"Готово: скачано {ok}, пропущено {skipped}, ошибок {failed}")
+    print(
+        f"Плейлист «{result.title}»: скачано {result.ok}, "
+        f"пропущено {result.skipped}, ошибок {result.failed}"
+    )
+    return result
+
+
+def download_playlists(
+    playlist_refs: Sequence[str],
+    token: str,
+    output_dir: Path,
+    quality: StreamQuality,
+    timeout: float,
+    delay: float,
+    page_size: int,
+    skip_existing: bool,
+) -> List[PlaylistResult]:
+    refs = unique_playlist_refs(playlist_refs)
+    client = build_client(token, timeout)
+    results: List[PlaylistResult] = []
+
+    for index, playlist_ref in enumerate(refs, start=1):
+        print(f"\n=== Плейлист {index}/{len(refs)}: {playlist_ref} ===")
+        try:
+            result = download_playlist(
+                client=client,
+                playlist_ref=playlist_ref,
+                output_dir=output_dir,
+                quality=quality,
+                delay=delay,
+                page_size=page_size,
+                skip_existing=skip_existing,
+            )
+        except UnauthorizedError:
+            raise
+        except Exception as exc:
+            playlist_id = parse_playlist_id(playlist_ref)
+            result = PlaylistResult(
+                playlist_id=playlist_id,
+                title=playlist_id,
+                error=str(exc),
+            )
+            print(f"  ошибка плейлиста {playlist_id}: {exc}")
+        results.append(result)
+        if index < len(refs):
+            time.sleep(delay)
+
+    print("\n=== Итого ===")
+    for result in results:
+        status = result.error or f"скачано {result.ok}, пропущено {result.skipped}, ошибок {result.failed}"
+        print(f"{result.title} ({result.playlist_id}): {status}")
+    return results
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Скачать плейлист с zvuk.com (мало запросов, длинные паузы)."
+        description="Скачать один или несколько плейлистов с zvuk.com (мало запросов, длинные паузы)."
     )
     parser.add_argument(
-        "playlist",
-        nargs="?",
-        default="https://zvuk.com/playlist/14104378",
-        help="Ссылка или ID плейлиста",
+        "playlists",
+        nargs="+",
+        metavar="PLAYLIST",
+        help="Ссылка или ID плейлиста; можно указать несколько через пробел",
     )
     parser.add_argument("--token", help="Токен авторизации (иначе ZVUK_TOKEN / .env / token.txt)")
     parser.add_argument(
@@ -341,8 +416,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     args = build_parser().parse_args(argv)
     token = resolve_token(args.token)
     try:
-        download_playlist(
-            playlist_ref=args.playlist,
+        download_playlists(
+            playlist_refs=args.playlists,
             token=token,
             output_dir=args.output,
             quality=args.quality,
