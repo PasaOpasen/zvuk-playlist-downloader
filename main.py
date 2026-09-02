@@ -32,7 +32,7 @@ UNSAFE_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 TOKEN_FILES = (".env", "token.txt")
 
 DEFAULT_TIMEOUT = 120.0
-DEFAULT_DELAY = 8.0
+DEFAULT_DELAY = 5.0
 DEFAULT_PAGE_SIZE = 100
 DEFAULT_OUTPUT = "downloads"
 QUALITY_FALLBACK = {
