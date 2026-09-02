@@ -1,0 +1,9 @@
+.venv/
+venv/
+.env
+token.txt
+downloads/
+__pycache__/
+*.pyc
+*.pyo
+.idea/
