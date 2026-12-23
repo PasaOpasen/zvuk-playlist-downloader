@@ -228,6 +228,7 @@ def download_playlist(
     delay: float,
     page_size: int,
     skip_existing: bool,
+    numerate_songs: bool = True,
 ) -> PlaylistResult:
     playlist_id = parse_playlist_id(playlist_ref)
     result = PlaylistResult(playlist_id=playlist_id, title=playlist_id)
@@ -255,6 +256,7 @@ def download_playlist(
 
     print(f"{result.title}: {len(tracks)} треков → {target_dir}")
     width = max(2, len(str(len(tracks))))
+    audio_suffixes = {".mp3", ".flac"}
 
     for index, track in enumerate(tracks, start=1):
         prefix = f"{index:0{width}d}"
@@ -264,8 +266,11 @@ def download_playlist(
         existing = next(
             (
                 path
-                for path in target_dir.glob(f"{prefix}. *")
-                if path.suffix.lower() in {".mp3", ".flac"}
+                for path in target_dir.glob("*")
+                if (
+                    path.suffix.lower() in audio_suffixes
+                    and path.stem.endswith(label)
+                )
             ),
             None,
         )
@@ -290,7 +295,7 @@ def download_playlist(
             time.sleep(delay)
             continue
 
-        filename = sanitize_filename(f"{prefix}. {label}") + extension_for(stream.stream, used_quality)
+        filename = sanitize_filename(f"{prefix}. {label}" if numerate_songs else label) + extension_for(stream.stream, used_quality)
         destination = target_dir / filename
         time.sleep(delay)
         try:
@@ -321,6 +326,7 @@ def download_playlists(
     delay: float,
     page_size: int,
     skip_existing: bool,
+    numerate_songs: bool = True,
 ) -> List[PlaylistResult]:
     refs = unique_playlist_refs(playlist_refs)
     client = build_client(token, timeout)
@@ -337,6 +343,7 @@ def download_playlists(
                 delay=delay,
                 page_size=page_size,
                 skip_existing=skip_existing,
+                numerate_songs=numerate_songs,
             )
         except UnauthorizedError:
             raise
@@ -403,6 +410,11 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Сколько треков брать за один запрос метаданных (по умолчанию {DEFAULT_PAGE_SIZE})",
     )
     parser.add_argument(
+        "--numerate-songs",
+        action="store_true",
+        help="Добавлять ли номер песни в начало её названия",
+    )
+    parser.add_argument(
         "--no-skip-existing",
         action="store_true",
         help="Качать заново даже если файл уже есть",
@@ -425,6 +437,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             delay=args.delay,
             page_size=max(1, args.page_size),
             skip_existing=not args.no_skip_existing,
+            numerate_songs=args.numerate_songs,
         )
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
