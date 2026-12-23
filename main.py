@@ -138,9 +138,10 @@ def fetch_playlist_tracks(client: Client, playlist_id: str, page_size: int, dela
         if not page:
             break
         tracks.extend(page)
-        if len(page) < page_size:
+        count = len(page)
+        if count < page_size - 10:  # sometimes Zvuk returns less than limit
             break
-        offset += page_size
+        offset += count
         time.sleep(delay)
     return tracks
 
