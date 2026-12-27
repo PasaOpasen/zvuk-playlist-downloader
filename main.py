@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Скачивание одного или нескольких плейлистов Zvuk по ссылке или ID.
+"""Скачивание плейлистов и избранного Zvuk по ссылке или ID.
 
 Токен берётся из --token, переменной ZVUK_TOKEN или файла .env / token.txt.
-К API ходим редко: треки плейлиста запрашиваются страницами, файлы качаются
+К API ходим редко: треки запрашиваются страницами, файлы качаются
 по одному с большой паузой и длинным таймаутом.
 """
 
@@ -16,7 +16,7 @@ import sys
 import time
 from pathlib import Path
 from dataclasses import dataclass
-from typing import List, Optional, Sequence
+from typing import Any, List, Optional, Sequence
 from urllib.parse import urlparse
 
 from zvuk_music import (
@@ -30,12 +30,18 @@ from zvuk_music import (
 from zvuk_music.models import SimpleTrack
 
 PLAYLIST_ID_RE = re.compile(r"/playlist/(\d+)", re.IGNORECASE)
+FAVORITES_PATH_RE = re.compile(r"^/(?:favorites|favourite)(?:/tracks)?/?$", re.IGNORECASE)
+FAVORITES_ALIASES = frozenset({"favorites", "favourite", "favorite", "liked", "любимое"})
+FAVORITES_ID = "favorites"
+FAVORITES_TITLE = "Любимое"
 UNSAFE_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 TOKEN_FILES = (".env", "token.txt")
 
 DEFAULT_TIMEOUT = 120.0
 DEFAULT_DELAY = 5.0
 DEFAULT_PAGE_SIZE = 100
+# getTracks на пачке около 100 ID часто возвращает пустой список.
+GET_TRACKS_BATCH_SIZE = 50
 DEFAULT_OUTPUT = "downloads"
 AUDIO_SUFFIXES = {".aac", ".flac", ".m4a", ".mp3", ".ogg", ".opus", ".wav", ".weba", ".webm"}
 TRACK_NUMBER_PREFIX_RE = re.compile(r"^\d+[\.\)\-_ ]+")
@@ -48,17 +54,41 @@ QUALITY_FALLBACK = {
 
 def parse_playlist_id(value: str) -> str:
     value = value.strip()
+    if not value:
+        raise ValueError(
+            "Пустая ссылка. Пример: https://zvuk.com/playlist/14104378 "
+            "или https://zvuk.com/favorites"
+        )
     if value.isdigit():
         return value
+
+    alias = value.casefold().strip().strip("/")
+    if alias in FAVORITES_ALIASES:
+        return FAVORITES_ID
+
     parsed = urlparse(value)
     if parsed.netloc and "zvuk.com" not in parsed.netloc.lower():
         raise ValueError(f"Ожидалась ссылка на zvuk.com, получено: {value}")
-    match = PLAYLIST_ID_RE.search(parsed.path or value)
+
+    path = parsed.path or ""
+    if (
+        FAVORITES_PATH_RE.match(path)
+        or FAVORITES_PATH_RE.match("/" + value.strip("/"))
+        or re.search(r"(?:^|/)(?:favorites|favourite)(?:/tracks)?/?$", value, re.IGNORECASE)
+    ):
+        return FAVORITES_ID
+
+    match = PLAYLIST_ID_RE.search(path or value)
     if not match:
         raise ValueError(
-            "Не удалось вытащить ID плейлиста. Пример: https://zvuk.com/playlist/14104378"
+            "Не удалось распознать источник. Примеры: "
+            "https://zvuk.com/playlist/14104378 или https://zvuk.com/favorites"
         )
     return match.group(1)
+
+
+def is_favorites_id(source_id: str) -> bool:
+    return source_id == FAVORITES_ID
 
 
 def parse_quality(value: str) -> StreamQuality:
@@ -146,6 +176,60 @@ def fetch_playlist_tracks(client: Client, playlist_id: str, page_size: int, dela
             break
         offset += count
         time.sleep(delay)
+    return tracks
+
+
+def _track_id(track: Any) -> str:
+    return str(getattr(track, "id", "") or "").strip()
+
+
+def fetch_track_details(client: Client, track_ids: Sequence[str], delay: float) -> List[Any]:
+    """Метаданные треков. Если большая пачка пустая, дробим её пополам."""
+    if not track_ids:
+        return []
+    detailed = with_retries(lambda ids=list(track_ids): client.get_tracks(ids)) or []
+    if detailed or len(track_ids) == 1:
+        return list(detailed)
+    time.sleep(delay)
+    mid = max(1, len(track_ids) // 2)
+    left = fetch_track_details(client, track_ids[:mid], delay)
+    time.sleep(delay)
+    right = fetch_track_details(client, track_ids[mid:], delay)
+    return left + right
+
+
+def fetch_favorite_tracks(client: Client, page_size: int, delay: float) -> List[Any]:
+    """Лайкнутые треки: сначала ID из коллекции, затем названия пачками."""
+    print("  запрашиваю список лайкнутых треков...")
+    liked = with_retries(client.get_liked_tracks) or []
+    track_ids: List[str] = []
+    seen = set()
+    for item in liked:
+        track_id = _track_id(item)
+        if not track_id or track_id in seen:
+            continue
+        seen.add(track_id)
+        track_ids.append(track_id)
+
+    print(f"  в избранном {len(track_ids)} треков, загружаю названия...")
+    if track_ids:
+        time.sleep(delay)
+    batch_size = max(1, min(page_size, GET_TRACKS_BATCH_SIZE))
+    tracks: List[Any] = []
+    for offset in range(0, len(track_ids), batch_size):
+        batch_ids = track_ids[offset : offset + batch_size]
+        detailed = fetch_track_details(client, batch_ids, delay)
+        by_id = {}
+        for track in detailed:
+            track_id = _track_id(track)
+            if track_id and track_id not in by_id:
+                by_id[track_id] = track
+        for track_id in batch_ids:
+            tracks.append(by_id.get(track_id) or SimpleTrack(id=track_id))
+        loaded = min(offset + len(batch_ids), len(track_ids))
+        print(f"  ... {loaded}/{len(track_ids)}")
+        if loaded < len(track_ids):
+            time.sleep(delay)
     return tracks
 
 
@@ -291,41 +375,17 @@ def unique_playlist_refs(refs: Sequence[str]) -> List[str]:
     return unique
 
 
-def download_playlist(
+def download_tracks(
     client: Client,
-    playlist_ref: str,
-    output_dir: Path,
+    tracks: Sequence[Any],
+    result: PlaylistResult,
+    target_dir: Path,
     quality: StreamQuality,
     delay: float,
-    page_size: int,
     skip_existing: bool,
     numerate_songs: bool = True,
     extra_files: Optional[Sequence[Path]] = None,
 ) -> PlaylistResult:
-    playlist_id = parse_playlist_id(playlist_ref)
-    result = PlaylistResult(playlist_id=playlist_id, title=playlist_id)
-
-    print(f"Плейлист {playlist_id}: запрашиваю метаданные...")
-    playlist = with_retries(lambda: client.get_playlist(playlist_id))
-    if playlist is None:
-        result.error = "не найден"
-        print(f"  плейлист {playlist_id} не найден, пропускаю")
-        return result
-
-    result.title = playlist.title or playlist_id
-    folder_name = sanitize_filename(result.title or f"playlist_{playlist_id}")
-    target_dir = output_dir / folder_name
-    target_dir.mkdir(parents=True, exist_ok=True)
-
-    time.sleep(delay)
-    tracks = fetch_playlist_tracks(client, playlist_id, page_size, delay)
-    if not tracks:
-        tracks = list(playlist.tracks or [])
-    if not tracks:
-        result.error = "нет треков"
-        print("  в плейлисте нет треков, пропускаю")
-        return result
-
     print(f"{result.title}: {len(tracks)} треков → {target_dir}")
     width = max(2, len(str(len(tracks))))
     extra_files = extra_files or []
@@ -389,10 +449,104 @@ def download_playlist(
         time.sleep(delay)
 
     print(
-        f"Плейлист «{result.title}»: скачано {result.ok}, "
+        f"«{result.title}»: скачано {result.ok}, "
         f"скопировано {result.copied}, пропущено {result.skipped}, ошибок {result.failed}"
     )
     return result
+
+
+def download_favorites(
+    client: Client,
+    output_dir: Path,
+    quality: StreamQuality,
+    delay: float,
+    page_size: int,
+    skip_existing: bool,
+    numerate_songs: bool = True,
+    extra_files: Optional[Sequence[Path]] = None,
+) -> PlaylistResult:
+    result = PlaylistResult(playlist_id=FAVORITES_ID, title=FAVORITES_TITLE)
+    print("Избранное: запрашиваю метаданные...")
+    tracks = fetch_favorite_tracks(client, page_size, delay)
+    if not tracks:
+        result.error = "нет треков"
+        print("  в избранном нет треков, пропускаю")
+        return result
+
+    folder_name = sanitize_filename(FAVORITES_TITLE)
+    target_dir = output_dir / folder_name
+    target_dir.mkdir(parents=True, exist_ok=True)
+    return download_tracks(
+        client=client,
+        tracks=tracks,
+        result=result,
+        target_dir=target_dir,
+        quality=quality,
+        delay=delay,
+        skip_existing=skip_existing,
+        numerate_songs=numerate_songs,
+        extra_files=extra_files,
+    )
+
+
+def download_playlist(
+    client: Client,
+    playlist_ref: str,
+    output_dir: Path,
+    quality: StreamQuality,
+    delay: float,
+    page_size: int,
+    skip_existing: bool,
+    numerate_songs: bool = True,
+    extra_files: Optional[Sequence[Path]] = None,
+) -> PlaylistResult:
+    playlist_id = parse_playlist_id(playlist_ref)
+    if is_favorites_id(playlist_id):
+        return download_favorites(
+            client=client,
+            output_dir=output_dir,
+            quality=quality,
+            delay=delay,
+            page_size=page_size,
+            skip_existing=skip_existing,
+            numerate_songs=numerate_songs,
+            extra_files=extra_files,
+        )
+
+    result = PlaylistResult(playlist_id=playlist_id, title=playlist_id)
+
+    print(f"Плейлист {playlist_id}: запрашиваю метаданные...")
+    playlist = with_retries(lambda: client.get_playlist(playlist_id))
+    if playlist is None:
+        result.error = "не найден"
+        print(f"  плейлист {playlist_id} не найден, пропускаю")
+        return result
+
+    result.title = playlist.title or playlist_id
+    folder_name = sanitize_filename(result.title or f"playlist_{playlist_id}")
+    target_dir = output_dir / folder_name
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    time.sleep(delay)
+    tracks = fetch_playlist_tracks(client, playlist_id, page_size, delay)
+    if not tracks:
+        tracks = list(playlist.tracks or [])
+    if not tracks:
+        result.error = "нет треков"
+        print("  в плейлисте нет треков, пропускаю")
+        return result
+
+    return download_tracks(
+        client=client,
+        tracks=tracks,
+        result=result,
+        target_dir=target_dir,
+        quality=quality,
+        delay=delay,
+        skip_existing=skip_existing,
+        numerate_songs=numerate_songs,
+        extra_files=extra_files,
+    )
 
 
 def download_playlists(
@@ -416,7 +570,9 @@ def download_playlists(
     results: List[PlaylistResult] = []
 
     for index, playlist_ref in enumerate(refs, start=1):
-        print(f"\n=== Плейлист {index}/{len(refs)}: {playlist_ref} ===")
+        source_id = parse_playlist_id(playlist_ref)
+        kind = "Избранное" if is_favorites_id(source_id) else "Плейлист"
+        print(f"\n=== {kind} {index}/{len(refs)}: {playlist_ref} ===")
         try:
             result = download_playlist(
                 client=client,
@@ -433,12 +589,13 @@ def download_playlists(
             raise
         except Exception as exc:
             playlist_id = parse_playlist_id(playlist_ref)
+            title = FAVORITES_TITLE if is_favorites_id(playlist_id) else playlist_id
             result = PlaylistResult(
                 playlist_id=playlist_id,
-                title=playlist_id,
+                title=title,
                 error=str(exc),
             )
-            print(f"  ошибка плейлиста {playlist_id}: {exc}")
+            print(f"  ошибка {kind.lower()} {playlist_id}: {exc}")
         results.append(result)
         if index < len(refs):
             time.sleep(delay)
@@ -455,13 +612,19 @@ def download_playlists(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Скачать один или несколько плейлистов с zvuk.com (мало запросов, длинные паузы)."
+        description=(
+            "Скачать плейлисты или избранное с zvuk.com "
+            "(мало запросов, длинные паузы)."
+        )
     )
     parser.add_argument(
         "playlists",
         nargs="+",
-        metavar="PLAYLIST",
-        help="Ссылка или ID плейлиста; можно указать несколько через пробел",
+        metavar="SOURCE",
+        help=(
+            "Ссылка или ID плейлиста, либо избранное "
+            "(https://zvuk.com/favorites); можно указать несколько через пробел"
+        ),
     )
     parser.add_argument("--token", help="Токен авторизации (иначе ZVUK_TOKEN / .env / token.txt)")
     parser.add_argument(

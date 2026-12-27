@@ -1,6 +1,6 @@
 # zvuk-downloader
 
-Скачивает плейлисты с [zvuk.com](https://zvuk.com) по ссылке или ID. Треки качаются по одному, с длинным таймаутом и паузой между запросами.
+Скачивает плейлисты и избранное с [zvuk.com](https://zvuk.com) по ссылке или ID. Треки качаются по одному, с длинным таймаутом и паузой между запросами.
 
 Нужен аккаунт Zvuk. Для качества `high` (320 kbps) и `flac` — платная подписка.
 
@@ -31,10 +31,14 @@ pip install -r requirements.txt
 
 ```bash
 python main.py https://zvuk.com/playlist/14104378
+python main.py https://zvuk.com/favorites
+python main.py favorites --quality flac
 python main.py 14104378 8081036 --quality flac
 python main.py https://zvuk.com/playlist/14104378 -o music -q high --delay 8
-python main.py https://zvuk.com/playlist/14104378 --extra-sources ~/Music/old --extra-sources ~/Music/archive
+python main.py https://zvuk.com/favorites --extra-sources ~/Music/old --extra-sources ~/Music/archive
 ```
+
+Подходят ссылки `https://zvuk.com/playlist/<id>`, числовой ID плейлиста и избранное: `https://zvuk.com/favorites` или слово `favorites`. Избранное сохраняется в `downloads/Любимое/`.
 
 Файлы пишутся в `downloads/<название плейлиста>/`. Уже скачанные треки пропускаются.
 
