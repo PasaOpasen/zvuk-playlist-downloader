@@ -33,9 +33,12 @@ pip install -r requirements.txt
 python main.py https://zvuk.com/playlist/14104378
 python main.py 14104378 8081036 --quality flac
 python main.py https://zvuk.com/playlist/14104378 -o music -q high --delay 8
+python main.py https://zvuk.com/playlist/14104378 --extra-sources ~/Music/old --extra-sources ~/Music/archive
 ```
 
 Файлы пишутся в `downloads/<название плейлиста>/`. Уже скачанные треки пропускаются.
+
+`--extra-sources` рекурсивно ищет непустые аудиофайлы в указанных папках. Если песня уже есть локально, скрипт копирует её в папку плейлиста и не скачивает. Если такой файл уже лежит в папке назначения, копирование не выполняется.
 
 ## Параметры
 
@@ -47,4 +50,5 @@ python main.py https://zvuk.com/playlist/14104378 -o music -q high --delay 8
 | `--delay` | `5` | Пауза между запросами, секунды |
 | `--page-size` | `100` | Треков метаданных за один запрос |
 | `--no-skip-existing` | — | Качать заново, даже если файл уже есть |
+| `--extra-sources` | — | Папка с уже имеющимися песнями; флаг можно указать несколько раз |
 | `--token` | — | Токен, если не задан через env/файл |

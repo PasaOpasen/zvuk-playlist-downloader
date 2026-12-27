@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -36,6 +37,8 @@ DEFAULT_TIMEOUT = 120.0
 DEFAULT_DELAY = 5.0
 DEFAULT_PAGE_SIZE = 100
 DEFAULT_OUTPUT = "downloads"
+AUDIO_SUFFIXES = {".aac", ".flac", ".m4a", ".mp3", ".ogg", ".opus", ".wav", ".weba", ".webm"}
+TRACK_NUMBER_PREFIX_RE = re.compile(r"^\d+[\.\)\-_ ]+")
 QUALITY_FALLBACK = {
     StreamQuality.FLAC: (StreamQuality.FLAC, StreamQuality.HIGH, StreamQuality.MID),
     StreamQuality.HIGH: (StreamQuality.HIGH, StreamQuality.MID),
@@ -198,11 +201,78 @@ def download_file(client: Client, url: str, destination: Path) -> None:
     tmp_path.replace(destination)
 
 
+def is_usable_audio(path: Path) -> bool:
+    if not path.is_file() or path.suffix.lower() not in AUDIO_SUFFIXES:
+        return False
+    try:
+        return path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def normalized_stem(stem: str) -> str:
+    return sanitize_filename(TRACK_NUMBER_PREFIX_RE.sub("", stem)).casefold()
+
+
+def stem_matches_label(stem: str, label: str) -> bool:
+    suffix_label = sanitize_filename(label)
+    if stem == suffix_label or stem.endswith(label) or stem.endswith(suffix_label):
+        return True
+    return normalized_stem(stem) == normalized_stem(label)
+
+
+def find_existing(target_dir: Path, label: str) -> Optional[Path]:
+    for path in target_dir.glob("*"):
+        if is_usable_audio(path) and stem_matches_label(path.stem, label):
+            return path
+    return None
+
+
+def resolve_extra_sources(paths: Optional[Sequence[Path]]) -> List[Path]:
+    resolved: List[Path] = []
+    for raw in paths or []:
+        folder = raw.expanduser()
+        if not folder.is_dir():
+            raise SystemExit(f"Папка --extra-sources не найдена: {folder}")
+        resolved.append(folder)
+    return resolved
+
+
+def collect_extra_source_files(sources: Sequence[Path]) -> List[Path]:
+    files: List[Path] = []
+    seen = set()
+    for source in sources:
+        for path in source.rglob("*"):
+            if not is_usable_audio(path):
+                continue
+            key = path.resolve()
+            if key in seen:
+                continue
+            seen.add(key)
+            files.append(path)
+    return files
+
+
+def find_extra_source(files: Sequence[Path], label: str) -> Optional[Path]:
+    for path in files:
+        if stem_matches_label(path.stem, label):
+            return path
+    return None
+
+
+def copy_local_track(source: Path, destination: Path) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if source.resolve() == destination.resolve():
+        return
+    shutil.copy2(source, destination)
+
+
 @dataclass
 class PlaylistResult:
     playlist_id: str
     title: str
     ok: int = 0
+    copied: int = 0
     skipped: int = 0
     failed: int = 0
     error: Optional[str] = None
@@ -230,6 +300,7 @@ def download_playlist(
     page_size: int,
     skip_existing: bool,
     numerate_songs: bool = True,
+    extra_files: Optional[Sequence[Path]] = None,
 ) -> PlaylistResult:
     playlist_id = parse_playlist_id(playlist_ref)
     result = PlaylistResult(playlist_id=playlist_id, title=playlist_id)
@@ -257,27 +328,31 @@ def download_playlist(
 
     print(f"{result.title}: {len(tracks)} треков → {target_dir}")
     width = max(2, len(str(len(tracks))))
-    audio_suffixes = {".mp3", ".flac"}
+    extra_files = extra_files or []
 
     for index, track in enumerate(tracks, start=1):
         prefix = f"{index:0{width}d}"
         label = track_label(track)
         print(f"[{prefix}/{len(tracks)}] {label}")
 
-        existing = next(
-            (
-                path
-                for path in target_dir.glob("*")
-                if (
-                    path.suffix.lower() in audio_suffixes
-                    and path.stem.endswith(label)
-                )
-            ),
-            None,
-        )
+        existing = find_existing(target_dir, label)
         if skip_existing and existing is not None:
             print(f"  уже есть: {existing.name}")
             result.skipped += 1
+            continue
+
+        local_copy = None if existing is not None else find_extra_source(extra_files, label)
+        if local_copy is not None:
+            filename = sanitize_filename(f"{prefix}. {label}" if numerate_songs else label) + local_copy.suffix.lower()
+            destination = target_dir / filename
+            try:
+                copy_local_track(local_copy, destination)
+            except Exception as exc:
+                print(f"  ошибка копирования: {exc}")
+                result.failed += 1
+                continue
+            print(f"  скопировано из {local_copy}: {destination.name}")
+            result.copied += 1
             continue
 
         try:
@@ -298,6 +373,8 @@ def download_playlist(
 
         filename = sanitize_filename(f"{prefix}. {label}" if numerate_songs else label) + extension_for(stream.stream, used_quality)
         destination = target_dir / filename
+        if destination.exists() and not skip_existing:
+            destination.unlink()
         time.sleep(delay)
         try:
             download_file(client, stream.stream, destination)
@@ -313,7 +390,7 @@ def download_playlist(
 
     print(
         f"Плейлист «{result.title}»: скачано {result.ok}, "
-        f"пропущено {result.skipped}, ошибок {result.failed}"
+        f"скопировано {result.copied}, пропущено {result.skipped}, ошибок {result.failed}"
     )
     return result
 
@@ -328,8 +405,13 @@ def download_playlists(
     page_size: int,
     skip_existing: bool,
     numerate_songs: bool = True,
+    extra_sources: Optional[Sequence[Path]] = None,
 ) -> List[PlaylistResult]:
     refs = unique_playlist_refs(playlist_refs)
+    extra_dirs = resolve_extra_sources(extra_sources)
+    extra_files = collect_extra_source_files(extra_dirs)
+    if extra_dirs:
+        print(f"Дополнительные источники: {len(extra_files)} непустых аудиофайлов")
     client = build_client(token, timeout)
     results: List[PlaylistResult] = []
 
@@ -345,6 +427,7 @@ def download_playlists(
                 page_size=page_size,
                 skip_existing=skip_existing,
                 numerate_songs=numerate_songs,
+                extra_files=extra_files,
             )
         except UnauthorizedError:
             raise
@@ -362,7 +445,10 @@ def download_playlists(
 
     print("\n=== Итого ===")
     for result in results:
-        status = result.error or f"скачано {result.ok}, пропущено {result.skipped}, ошибок {result.failed}"
+        status = result.error or (
+            f"скачано {result.ok}, скопировано {result.copied}, "
+            f"пропущено {result.skipped}, ошибок {result.failed}"
+        )
         print(f"{result.title} ({result.playlist_id}): {status}")
     return results
 
@@ -420,6 +506,14 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Качать заново даже если файл уже есть",
     )
+    parser.add_argument(
+        "--extra-sources",
+        action="append",
+        type=Path,
+        default=[],
+        metavar="DIR",
+        help="Папка с уже имеющимися песнями; флаг можно указать несколько раз",
+    )
     return parser
 
 
@@ -439,6 +533,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             page_size=max(1, args.page_size),
             skip_existing=not args.no_skip_existing,
             numerate_songs=args.numerate_songs,
+            extra_sources=args.extra_sources,
         )
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
