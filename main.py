@@ -22,12 +22,14 @@ from urllib.parse import urlparse
 from zvuk_music import (
     BotDetectedError,
     Client,
+    GraphQLError,
     RateLimitError,
     StreamQuality,
     TimedOutError,
     UnauthorizedError,
 )
 from zvuk_music.models import SimpleTrack
+from zvuk_music.utils.request import TINY_API_URL
 
 PLAYLIST_ID_RE = re.compile(r"/playlist/(\d+)", re.IGNORECASE)
 FAVORITES_PATH_RE = re.compile(r"^/(?:favorites|favourite)(?:/tracks)?/?$", re.IGNORECASE)
@@ -42,7 +44,22 @@ DEFAULT_DELAY = 5.0
 DEFAULT_PAGE_SIZE = 100
 # getTracks на пачке около 100 ID часто возвращает пустой список.
 GET_TRACKS_BATCH_SIZE = 50
+TOKEN_RECHECK_SECONDS = 60.0
 DEFAULT_OUTPUT = "downloads"
+FAVORITE_TRACKS_QUERY = """
+query userTracks($orderBy: TrackOrderByType, $orderDirection: OrderDirectionType) {
+  collection {
+    tracks(orderBy: $orderBy, orderDirection: $orderDirection) {
+      id
+      title
+      artists {
+        id
+        title
+      }
+    }
+  }
+}
+"""
 AUDIO_SUFFIXES = {".aac", ".flac", ".m4a", ".mp3", ".ogg", ".opus", ".wav", ".weba", ".webm"}
 TRACK_NUMBER_PREFIX_RE = re.compile(r"^\d+[\.\)\-_ ]+")
 QUALITY_FALLBACK = {
@@ -135,6 +152,131 @@ def resolve_token(cli_token: Optional[str]) -> str:
     return token
 
 
+def persist_token(token: str) -> None:
+    root = Path.cwd()
+    env_path = root / ".env"
+    token_path = root / "token.txt"
+    if env_path.is_file():
+        lines = env_path.read_text(encoding="utf-8").splitlines()
+        written = False
+        updated: List[str] = []
+        for line in lines:
+            if line.strip().upper().startswith("ZVUK_TOKEN="):
+                updated.append(f"ZVUK_TOKEN={token}")
+                written = True
+            else:
+                updated.append(line)
+        if not written:
+            updated.append(f"ZVUK_TOKEN={token}")
+        env_path.write_text("\n".join(updated) + "\n", encoding="utf-8")
+        return
+    if token_path.is_file():
+        token_path.write_text(token + "\n", encoding="utf-8")
+        return
+    env_path.write_text(f"ZVUK_TOKEN={token}\n", encoding="utf-8")
+
+
+def build_client(token: str, timeout: float) -> Client:
+    # 1 запрос в секунду на уровне клиента; между треками дополнительно спим дольше.
+    return Client(token=token, timeout=timeout, rate_limit=1)
+
+
+@dataclass
+class Session:
+    token: str
+    timeout: float
+    client: Client
+    token_ok_at: float = 0.0
+
+    def apply_token(self, token: str) -> None:
+        self.token = token
+        self.client.token = token
+        self.client._request.set_authorization(token)
+        self.token_ok_at = 0.0
+
+    def mark_token_ok(self) -> None:
+        self.token_ok_at = time.monotonic()
+
+    def token_recently_ok(self) -> bool:
+        return self.token_ok_at > 0 and (time.monotonic() - self.token_ok_at) < TOKEN_RECHECK_SECONDS
+
+    def token_accepted(self) -> bool:
+        if self.token_recently_ok():
+            return True
+        try:
+            profile = self.client.get_profile()
+        except UnauthorizedError:
+            return False
+        except BotDetectedError:
+            try:
+                self.client.get_liked_tracks()
+            except UnauthorizedError:
+                return False
+            except Exception:
+                return False
+            self.mark_token_ok()
+            return True
+        except Exception:
+            return False
+        if profile is None or profile.result is None:
+            return False
+        if profile.result.is_anonymous:
+            return False
+        self.mark_token_ok()
+        return True
+
+    def ensure_token(self) -> bool:
+        if self.token_recently_ok():
+            return True
+        if self.refresh_token():
+            return True
+        return self.token_accepted()
+
+    def refresh_token(self) -> bool:
+        """Попытаться получить рабочий токен заново.
+
+        Сначала перечитываем локальные файлы на случай, если токен уже обновили
+        вручную. Затем запрашиваем /api/tiny/profile: при живой сессии там
+        приходит актуальное поле token.
+        """
+        print("  пробую обновить токен...")
+        candidates: List[str] = []
+        file_token = (os.environ.get("ZVUK_TOKEN") or load_token_from_files(Path.cwd()) or "").strip()
+        if file_token:
+            candidates.append(file_token)
+
+        try:
+            profile = self.client._request.get(f"{TINY_API_URL}/profile")
+        except UnauthorizedError:
+            profile = None
+        except Exception as exc:
+            print(f"  профиль для обновления токена недоступен: {exc}")
+            profile = None
+
+        if isinstance(profile, dict):
+            profile_token = str(profile.get("token") or "").strip()
+            if profile_token:
+                candidates.append(profile_token)
+
+        seen = set()
+        for candidate in candidates:
+            if not candidate or candidate in seen:
+                continue
+            seen.add(candidate)
+            changed = candidate != self.token
+            self.apply_token(candidate)
+            if self.token_accepted():
+                if changed:
+                    persist_token(candidate)
+                    print("  токен обновлён")
+                else:
+                    print("  текущий токен ещё принимается")
+                return True
+
+        print("  обновить токен не удалось")
+        return False
+
+
 def sanitize_filename(name: str, max_len: int = 120) -> str:
     name = UNSAFE_FILENAME_RE.sub("_", name).strip(" .")
     name = re.sub(r"\s+", " ", name)
@@ -156,11 +298,6 @@ def track_label(track: SimpleTrack) -> str:
     if artists:
         return f"{artists} - {title}"
     return title
-
-
-def build_client(token: str, timeout: float) -> Client:
-    # 1 запрос в секунду на уровне клиента; между треками дополнительно спим дольше.
-    return Client(token=token, timeout=timeout, rate_limit=1)
 
 
 def fetch_playlist_tracks(client: Client, playlist_id: str, page_size: int, delay: float) -> List[SimpleTrack]:
@@ -198,9 +335,8 @@ def fetch_track_details(client: Client, track_ids: Sequence[str], delay: float) 
     return left + right
 
 
-def fetch_favorite_tracks(client: Client, page_size: int, delay: float) -> List[Any]:
-    """Лайкнутые треки: сначала ID из коллекции, затем названия пачками."""
-    print("  запрашиваю список лайкнутых треков...")
+def fetch_favorite_tracks_fallback(client: Client, page_size: int, delay: float) -> List[Any]:
+    """Запасной путь: ID из коллекции, затем названия пачками."""
     liked = with_retries(client.get_liked_tracks) or []
     track_ids: List[str] = []
     seen = set()
@@ -212,8 +348,6 @@ def fetch_favorite_tracks(client: Client, page_size: int, delay: float) -> List[
         track_ids.append(track_id)
 
     print(f"  в избранном {len(track_ids)} треков, загружаю названия...")
-    if track_ids:
-        time.sleep(delay)
     batch_size = max(1, min(page_size, GET_TRACKS_BATCH_SIZE))
     tracks: List[Any] = []
     for offset in range(0, len(track_ids), batch_size):
@@ -229,8 +363,41 @@ def fetch_favorite_tracks(client: Client, page_size: int, delay: float) -> List[
         loaded = min(offset + len(batch_ids), len(track_ids))
         print(f"  ... {loaded}/{len(track_ids)}")
         if loaded < len(track_ids):
-            time.sleep(delay)
+            time.sleep(min(delay, 1.0))
     return tracks
+
+
+def fetch_favorite_tracks(client: Client, page_size: int, delay: float) -> List[Any]:
+    """Лайкнутые треки одним GraphQL-запросом вместе с названиями."""
+    print("  запрашиваю список лайкнутых треков...")
+    try:
+        result = with_retries(
+            lambda: client._request.graphql(
+                FAVORITE_TRACKS_QUERY,
+                "userTracks",
+                {"orderBy": "dateAdded", "orderDirection": "desc"},
+            )
+        ) or {}
+        raw_tracks = ((result.get("collection") or {}).get("tracks") or [])
+        tracks: List[Any] = []
+        seen = set()
+        for item in raw_tracks:
+            track = SimpleTrack.de_json(item, client) if isinstance(item, dict) else None
+            track_id = _track_id(track) if track is not None else _track_id(item)
+            if not track_id or track_id in seen:
+                continue
+            seen.add(track_id)
+            tracks.append(track or SimpleTrack(id=track_id))
+        if tracks:
+            untitled = sum(1 for track in tracks if not getattr(track, "title", ""))
+            extra = f", без названия {untitled}" if untitled else ""
+            print(f"  в избранном {len(tracks)} треков{extra}")
+            return tracks
+    except UnauthorizedError:
+        raise
+    except Exception as exc:
+        print(f"  быстрый запрос избранного не сработал ({exc}), запасной путь...")
+    return fetch_favorite_tracks_fallback(client, page_size, delay)
 
 
 def sleep_after_error(seconds: float, reason: str) -> None:
@@ -264,14 +431,22 @@ def with_retries(action, *, attempts: int = 3, wait: float = 45.0):
 
 def pick_stream(client: Client, track_id: str, quality: StreamQuality):
     last_error: Optional[BaseException] = None
+    saw_unauthorized = False
     for candidate in QUALITY_FALLBACK[quality]:
         try:
             stream = with_retries(lambda q=candidate: client.get_direct_stream_url(track_id, q))
+        except UnauthorizedError as exc:
+            # Tiny API отвечает 403 и на протухший токен, и на takedown конкретного трека.
+            last_error = exc
+            saw_unauthorized = True
+            continue
         except (BotDetectedError, RateLimitError, TimedOutError) as exc:
             last_error = exc
             continue
         if stream and stream.stream:
             return stream, candidate
+    if saw_unauthorized and isinstance(last_error, UnauthorizedError):
+        raise last_error
     if last_error:
         raise last_error
     return None, quality
@@ -375,8 +550,25 @@ def unique_playlist_refs(refs: Sequence[str]) -> List[str]:
     return unique
 
 
+def resolve_stream(session: Session, track_id: str, quality: StreamQuality):
+    try:
+        return pick_stream(session.client, track_id, quality)
+    except UnauthorizedError:
+        old_token = session.token
+        if not session.ensure_token():
+            raise SystemExit("Токен отклонён. Проверьте ZVUK_TOKEN и подписку.")
+        if session.token != old_token:
+            try:
+                return pick_stream(session.client, track_id, quality)
+            except UnauthorizedError:
+                if session.token_accepted():
+                    return None, quality
+                raise SystemExit("Токен отклонён. Проверьте ZVUK_TOKEN и подписку.")
+        return None, quality
+
+
 def download_tracks(
-    client: Client,
+    session: Session,
     tracks: Sequence[Any],
     result: PlaylistResult,
     target_dir: Path,
@@ -416,7 +608,7 @@ def download_tracks(
             continue
 
         try:
-            stream, used_quality = pick_stream(client, track.id, quality)
+            stream, used_quality = resolve_stream(session, track.id, quality)
         except UnauthorizedError:
             raise SystemExit("Токен отклонён. Проверьте ZVUK_TOKEN и подписку.")
         except Exception as exc:
@@ -426,7 +618,7 @@ def download_tracks(
             continue
 
         if stream is None:
-            print("  нет прямой ссылки на файл (нужна подписка или трек недоступен)")
+            print("  нет прямой ссылки на файл (трек недоступен или снят с публикации)")
             result.failed += 1
             time.sleep(delay)
             continue
@@ -437,7 +629,15 @@ def download_tracks(
             destination.unlink()
         time.sleep(delay)
         try:
-            download_file(client, stream.stream, destination)
+            download_file(session.client, stream.stream, destination)
+        except UnauthorizedError:
+            if session.ensure_token():
+                print("  нет прямой ссылки на файл (трек недоступен или снят с публикации)")
+            else:
+                raise SystemExit("Токен отклонён. Проверьте ZVUK_TOKEN и подписку.")
+            result.failed += 1
+            time.sleep(delay)
+            continue
         except Exception as exc:
             print(f"  ошибка скачивания: {exc}")
             result.failed += 1
@@ -456,7 +656,7 @@ def download_tracks(
 
 
 def download_favorites(
-    client: Client,
+    session: Session,
     output_dir: Path,
     quality: StreamQuality,
     delay: float,
@@ -467,7 +667,12 @@ def download_favorites(
 ) -> PlaylistResult:
     result = PlaylistResult(playlist_id=FAVORITES_ID, title=FAVORITES_TITLE)
     print("Избранное: запрашиваю метаданные...")
-    tracks = fetch_favorite_tracks(client, page_size, delay)
+    try:
+        tracks = fetch_favorite_tracks(session.client, page_size, delay)
+    except UnauthorizedError:
+        if not session.ensure_token():
+            raise
+        tracks = fetch_favorite_tracks(session.client, page_size, delay)
     if not tracks:
         result.error = "нет треков"
         print("  в избранном нет треков, пропускаю")
@@ -477,7 +682,7 @@ def download_favorites(
     target_dir = output_dir / folder_name
     target_dir.mkdir(parents=True, exist_ok=True)
     return download_tracks(
-        client=client,
+        session=session,
         tracks=tracks,
         result=result,
         target_dir=target_dir,
@@ -490,7 +695,7 @@ def download_favorites(
 
 
 def download_playlist(
-    client: Client,
+    session: Session,
     playlist_ref: str,
     output_dir: Path,
     quality: StreamQuality,
@@ -503,7 +708,7 @@ def download_playlist(
     playlist_id = parse_playlist_id(playlist_ref)
     if is_favorites_id(playlist_id):
         return download_favorites(
-            client=client,
+            session=session,
             output_dir=output_dir,
             quality=quality,
             delay=delay,
@@ -513,6 +718,7 @@ def download_playlist(
             extra_files=extra_files,
         )
 
+    client = session.client
     result = PlaylistResult(playlist_id=playlist_id, title=playlist_id)
 
     print(f"Плейлист {playlist_id}: запрашиваю метаданные...")
@@ -537,7 +743,7 @@ def download_playlist(
         return result
 
     return download_tracks(
-        client=client,
+        session=session,
         tracks=tracks,
         result=result,
         target_dir=target_dir,
@@ -566,7 +772,7 @@ def download_playlists(
     extra_files = collect_extra_source_files(extra_dirs)
     if extra_dirs:
         print(f"Дополнительные источники: {len(extra_files)} непустых аудиофайлов")
-    client = build_client(token, timeout)
+    session = Session(token=token, timeout=timeout, client=build_client(token, timeout))
     results: List[PlaylistResult] = []
 
     for index, playlist_ref in enumerate(refs, start=1):
@@ -575,7 +781,7 @@ def download_playlists(
         print(f"\n=== {kind} {index}/{len(refs)}: {playlist_ref} ===")
         try:
             result = download_playlist(
-                client=client,
+                session=session,
                 playlist_ref=playlist_ref,
                 output_dir=output_dir,
                 quality=quality,
@@ -586,7 +792,20 @@ def download_playlists(
                 extra_files=extra_files,
             )
         except UnauthorizedError:
-            raise
+            if session.ensure_token():
+                result = download_playlist(
+                    session=session,
+                    playlist_ref=playlist_ref,
+                    output_dir=output_dir,
+                    quality=quality,
+                    delay=delay,
+                    page_size=page_size,
+                    skip_existing=skip_existing,
+                    numerate_songs=numerate_songs,
+                    extra_files=extra_files,
+                )
+            else:
+                raise
         except Exception as exc:
             playlist_id = parse_playlist_id(playlist_ref)
             title = FAVORITES_TITLE if is_favorites_id(playlist_id) else playlist_id

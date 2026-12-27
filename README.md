@@ -38,7 +38,9 @@ python main.py https://zvuk.com/playlist/14104378 -o music -q high --delay 8
 python main.py https://zvuk.com/favorites --extra-sources ~/Music/old --extra-sources ~/Music/archive
 ```
 
-Подходят ссылки `https://zvuk.com/playlist/<id>`, числовой ID плейлиста и избранное: `https://zvuk.com/favorites` или слово `favorites`. Избранное сохраняется в `downloads/Любимое/`.
+Подходят ссылки `https://zvuk.com/playlist/<id>`, числовой ID плейлиста и избранное: `https://zvuk.com/favorites` или слово `favorites`. Избранное сохраняется в `downloads/Любимое/`. Список избранного запрашивается одним GraphQL-запросом вместе с названиями треков.
+
+Если API отвечает 403, скрипт сначала проверяет токен и пытается обновить его через `/api/tiny/profile` или локальный `.env` / `token.txt`. Если токен живой, недоступный трек пропускается: так бывает у снятых с публикации записей.
 
 Файлы пишутся в `downloads/<название плейлиста>/`. Уже скачанные треки пропускаются.
 
